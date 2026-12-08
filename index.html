@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Стрела провеса по фото</title>
+<style>
+* { box-sizing: border-box }
+body { max-width: 1150px; margin: auto; padding: 1rem; font: 16px/1.45 system-ui,sans-serif; color: #152e42; background: #f3f6f7 }
+section,details { background: white; border: 1px solid #c7d4da; border-radius: .6rem; padding: 1rem; margin: .8rem 0 }
+h1,h2,p { margin: .3em 0 .6em } h2 { font-size: 1.15rem }
+.row { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem }
+label { display: grid; gap: .2rem } input,select,button { font: inherit; max-width: 100%; padding: .4rem }
+input[type=number] { width: 9rem } button { cursor: pointer }
+#viewport { overflow: auto; max-height: 75vh; background: #243444 }
+#scene { display: block; position: relative; width: 100%; cursor: crosshair }
+canvas { width: 100%; display: block } svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
+#result { font-weight: 650 } #message { color: #8c3717 }
+</style>
+<h1>Стрела провеса по фото</h1>
+<p>Один пролёт и один провод на серию. Снимки обрабатываются на устройстве.</p>
+<details open><summary>Как снять пролёт и задать масштаб</summary>
+<p>Начните с трёх обзорных кадров подряд в тихую погоду: один примерно напротив середины пролёта, ещё два со смещением вдоль линии с той же стороны. В каждом кадре нужны обе опоры целиком, подвесы и непрерывно видимый провод. Используйте основную камеру, исходные файлы без панорамы и цифрового зума.</p>
+<p>На каждой опоре выберите вертикальный отрезок известной высоты. Его верх и низ должны быть видны, находиться один над другим и в вертикальной плоскости выбранного провода. При вынесенной траверсе ось стойки может не подходить. Полная высота опоры вместе с заглублением не равна видимой высоте.</p>
+</details>
+<section><h2>1. Размеры пролёта</h2><div class="row">
+<label>Слева, м<input id="left" type="number" min="0" step="any" placeholder="Высота"></label>
+<label>Справа, м<input id="right" type="number" min="0" step="any" placeholder="Высота"></label>
+<label>Длина по горизонтали, м<input id="span" type="number" min="0" step="any" placeholder="Необязательно"></label>
+<label>Источник размеров<select id="source"><option>Проект</option><option>Обмер на месте</option><option>Смешанные данные</option></select></label>
+</div><p>Длина между осями вертикалей нужна только для положения максимума в метрах. Стрела масштабируется по высотам; при проектных данных это оценка в проектном масштабе.</p></section>
+<section><h2>2. Снимок и разметка</h2>
+<label>Добавить кадры одного пролёта<input id="files" type="file" accept="image/*" multiple></label>
+<div class="row"><label>Текущий кадр<select id="frames"></select></label>
+<label>Увеличение<select id="zoom"><option value="1">×1</option><option value="2">×2</option><option value="4">×4</option><option value="8">×8</option></select></label>
+<button id="undo" type="button">Отменить точку</button>
+<button id="remove" type="button">Убрать кадр</button></div>
+<p id="step" aria-live="polite"></p>
+<div id="viewport"><div id="scene" hidden><canvas></canvas><svg aria-hidden="true"></svg></div></div>
+<p id="message" role="status"></p><p id="result"></p>
+<button id="confirm" type="button" disabled>Обводка совпадает — принять кадр</button>
+</section>
+<section><h2>3. Сравнение принятых кадров</h2><ul id="results"></ul><p id="summary"></p>
+<p>Размах показывает повторяемость. Ошибка проектной высоты, отклонение провода ветром и искажения объектива могут смещать все результаты в одну сторону. Серия хранится до закрытия страницы.</p></section>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const canvas = document.querySelector("canvas"), overlay = document.querySelector("svg");
+const ctx = canvas.getContext("2d", {willReadFrequently: true});
+const frames = [];
+let current, raster, candidate, loadVersion = 0;
+const number = (v, digits = 2) => v.toLocaleString("ru-RU", {maximumFractionDigits: digits});
+function requireValue(test, message) { if (!test) throw new Error(message); }
+
+// Центральная проекция плоскости. x — доля расстояния между вертикалями;
+// y — высота над наклонной прямой между нижними метками (сдвиг на линейную
+// функцию x не меняет вертикального отклонения от хорды).
+function homography(from, to) {
+  const rows = [];
+  from.forEach(([x,y], i) => {
+    const [u,v] = to[i];
+    rows.push([x,y,1,0,0,0,-u*x,-u*y,u], [0,0,0,x,y,1,-v*x,-v*y,v]);
+  });
+  for (let k=0; k<8; k++) {
+    let pivot = k;
+    for (let i=k+1; i<8; i++) if (Math.abs(rows[i][k]) > Math.abs(rows[pivot][k])) pivot = i;
+    requireValue(Math.abs(rows[pivot][k]) > 1e-10, "Опорные точки не задают плоскость. Проверьте разметку.");
+    [rows[k],rows[pivot]] = [rows[pivot],rows[k]];
+    const scale = rows[k][k];
+    for (let j=k; j<=8; j++) rows[k][j] /= scale;
+    for (let i=0; i<8; i++) {
+      if (i === k) continue;
+      const factor = rows[i][k];
+      for (let j=k; j<=8; j++) rows[i][j] -= factor * rows[k][j];
+    }
+  }
+  const h = rows.map(r => r[8]);
+  return ([x,y]) => {
+    const w = h[6]*x + h[7]*y + 1;
+    requireValue(Math.abs(w) > 1e-9, "Вырожденная перспектива. Выберите более боковой ракурс.");
+    return [(h[0]*x+h[1]*y+h[2])/w, (h[3]*x+h[4]*y+h[5])/w];
+  };
+}
+function calibration(points, heights) {
+  const [a,b,c,d] = points;
+  requireValue(a[1]-b[1] >= 12 && c[1]-d[1] >= 12 && Math.min(c[0]-a[0],d[0]-b[0]) >= 30,
+    "Проверьте порядок: низ и верх слева, затем низ и верх справа. Высоты должны различаться на снимке не менее чем на 12 пикселей.");
+  const corners = [a,b,d,c];
+  const crosses = corners.map((p,i) => {
+    const q = corners[(i+1)%4], r = corners[(i+2)%4];
+    return (q[0]-p[0])*(r[1]-q[1]) - (q[1]-p[1])*(r[0]-q[0]);
+  });
+  requireValue(crosses.every(v => v>0), "Контур опорных точек пересекается. Проверьте вертикали.");
+  const world = [[0,0],[0,heights[0]],[1,0],[1,heights[1]]];
+  return {photo: homography(world,points), plane: homography(points,world)};
+}
+// Билинейная яркость: разность центра и двух флангов выделяет тонкую
+// светлую или тёмную жилу, подавляя однородный фон и одиночную ступень.
+function luminance(image,x,y) {
+  if (x<0 || y<0 || x>=image.width-1 || y>=image.height-1) return NaN;
+  const ix=Math.floor(x), iy=Math.floor(y), dx=x-ix, dy=y-iy;
+  function at(i,j) {
+    const k=4*(j*image.width+i);
+    return .299*image.data[k]+.587*image.data[k+1]+.114*image.data[k+2];
+  }
+  return (1-dy)*((1-dx)*at(ix,iy)+dx*at(ix+1,iy)) + dy*((1-dx)*at(ix,iy+1)+dx*at(ix+1,iy+1));
+}
+function trace(image,points,heights) {
+  const {plane,photo} = calibration(points.slice(0,4),heights);
+  const [left,right,...guides] = points.slice(4).map(plane);
+  const width=right[0]-left[0];
+  requireValue(width>.5, "Проверьте левый и правый подвесы одной фазы.");
+  const chord=x=>left[1]+(right[1]-left[1])*(x-left[0])/width;
+  const shape=t=>4*t*(1-t);
+  const anchors=guides.map(([x,y])=>({t:(x-left[0])/width, sag:chord(x)-y})).sort((a,b)=>a.t-b.t);
+  requireValue(anchors.every(a=>a.t>.01 && a.t<.99 && a.sag>0), "Метка провода должна быть между подвесами, ниже хорды.");
+  const central=anchors.reduce((a,b)=>Math.abs(a.t-.5)<Math.abs(b.t-.5)?a:b);
+  requireValue(Math.abs(central.t-.5)<.3, "Добавьте метку провода в средней части пролёта.");
+  const amplitude=central.sag/shape(central.t);
+  const knots=[{t:0,sag:0},...anchors,{t:1,sag:0}];
+  const samples=[];
+  let segment=1;
+  for (let i=1;i<200;i++) {
+    const t=i/200, x=left[0]+width*t;
+    while (knots[segment].t<t) segment++;
+    const a=knots[segment-1], b=knots[segment];
+    const blend=(t-a.t)/(b.t-a.t);
+    const sag=amplitude*shape(t)+(1-blend)*(a.sag-amplitude*shape(a.t))+blend*(b.sag-amplitude*shape(b.t));
+    const y=chord(x)-sag, p=photo([x,y]), up=photo([x,y+.01]);
+    const norm=Math.hypot(up[0]-p[0],up[1]-p[1]);
+    requireValue(norm>1e-8, "Недостаточный вертикальный масштаб.");
+    const vx=(up[0]-p[0])/norm, vy=(up[1]-p[1])/norm;
+    const light=d=>luminance(image,p[0]+d*vx,p[1]+d*vy);
+    let best=6, offset=null;
+    for (let d=-5;d<=5;d+=.5) {
+      const mid=light(d), low=light(d-3)-mid, high=light(d+3)-mid;
+      const score=Math.sign(low)===Math.sign(high) ? Math.min(Math.abs(low),Math.abs(high))-.35*Math.abs(d) : 0;
+      if (score>best) { best=score; offset=d; }
+    }
+    if (offset===null) { samples.push(null); continue; }
+    const spot=[p[0]+offset*vx,p[1]+offset*vy];
+    samples.push({x,sag:chord(x)-plane(spot)[1],spot,t});
+  }
+  const hits=samples.filter(Boolean);
+  requireValue(hits.length>=150, "Недостаточно видимых участков провода. Уточните линию дополнительными метками или используйте другой кадр.");
+  // Локальная медиана защищает максимум от одиночного контрастного пикселя.
+  const profile=[];
+  for (let i=2;i<samples.length-2;i++) {
+    const window=samples.slice(i-2,i+3).filter(Boolean).sort((a,b)=>a.sag-b.sag);
+    if (window.length<3) continue;
+    const t=(i+1)/200, x=left[0]+t*width, sag=window[Math.floor(window.length/2)].sag;
+    profile.push({i,t,x,sag,spot:photo([x,chord(x)-sag])});
+  }
+  requireValue(profile.every((p,i)=>i===0 || p.i-profile[i-1].i<12) &&
+    profile[0]?.t<.06 && profile.at(-1)?.t>.94, "В обводке есть разрыв. Добавьте точку на этом участке или смените кадр.");
+  const peak=profile.reduce((a,b)=>a.sag>=b.sag?a:b);
+  requireValue(peak.sag>0, "Положительная стрела не найдена.");
+  return {profile,peak,top:photo([peak.x,chord(peak.x)])};
+}
+
+const steps=["Низ левой вертикали","Верх левой вертикали","Низ правой вертикали","Верх правой вертикали","Левый подвес провода","Правый подвес того же провода","Точка на проводе примерно посередине пролёта"];
+function draw(tag,attrs) {
+  const el=document.createElementNS("http://www.w3.org/2000/svg",tag);
+  for (const [k,v] of Object.entries(attrs)) el.setAttribute(k,v);
+  overlay.append(el);
+}
+function line(points,color) {
+  draw("polyline",{points:points.map(p=>p.join(",")).join(" "),fill:"none",stroke:color,"stroke-width":2,"vector-effect":"non-scaling-stroke"});
+}
+function compare() {
+  const accepted=frames.filter(f=>f.accepted);
+  $("results").replaceChildren();
+  for (const f of accepted) {
+    const item=document.createElement("li"); item.textContent=`${f.file.name}: ${f.accepted.text}`;
+    $("results").append(item);
+  }
+  const values=accepted.map(f=>f.accepted.sag).sort((a,b)=>a-b);
+  const mid=Math.floor(values.length/2);
+  $("summary").textContent=values.length<2 ? "Для сравнения примите хотя бы два кадра." :
+    `Кадров: ${values.length}. Медиана: ${number((values[mid]+values[Math.floor((values.length-1)/2)])/2)} м. Размах: ${number(values.at(-1)-values[0])} м.`;
+}
+function refresh() {
+  candidate=null; overlay.replaceChildren();
+  $("result").textContent=""; $("message").textContent="";
+  $("confirm").disabled=true;
+  $("remove").disabled=!current;
+  const points=current?.points ?? [];
+  $("undo").disabled=!points.length || !raster;
+  $("step").textContent=!current?"Добавьте обзорный снимок.":!raster?"Загрузка кадра…":steps[points.length] ?
+    `Отметьте: ${steps[points.length]}.`:"Проверьте зелёную обводку. Для уточнения нажмите на настоящий провод в месте отклонения.";
+  if (!raster) return;
+  if (points.length>=2) line(points.slice(0,2),"#55d9ff");
+  if (points.length>=4) line(points.slice(2,4),"#55d9ff");
+  if (points.length>=6) line(points.slice(4,6),"#ffd24a");
+  if (points.length>=7) {
+    try {
+      const heights=[$("left").valueAsNumber,$("right").valueAsNumber];
+      requireValue(heights.every(h=>Number.isFinite(h)&&h>0),"Введите обе видимые высоты в метрах.");
+      const span=$("span").valueAsNumber;
+      requireValue(!$("span").validity.badInput && ($("span").value==="" || span>0),"Длина пролёта должна быть положительной.");
+      const {profile,peak,top}=trace(raster,points,heights);
+      line(profile.map(p=>p.spot),"#22e58a"); line([top,peak.spot],"#ff7ac4");
+      const position=span>0?`; ${number(peak.x*span,1)} м от левой опорной вертикали`:"";
+      const text=`Стрела ≈ ${number(peak.sag)} м; ${number(peak.t*100,1)} % от левого подвеса${position}. Размеры: ${$("source").value}.`;
+      candidate={sag:peak.sag,text}; $("result").textContent=text;
+      $("confirm").disabled=!!current.accepted;
+    } catch (e) { $("message").textContent=e.message; }
+  }
+  points.forEach(([cx,cy],i)=>draw("circle",{cx,cy,r:Math.max(1.4,3*canvas.width/Math.max(1,canvas.clientWidth)),fill:i<4?"#55d9ff":"#ffd24a",stroke:"#162736","stroke-width":1,"vector-effect":"non-scaling-stroke"}));
+}
+async function showFrame() {
+  const version=++loadVersion;
+  current=frames[$("frames").selectedIndex]; raster=null;
+  $("scene").style.display="none"; refresh(); compare();
+  if (!current) return;
+  const url=URL.createObjectURL(current.file);
+  try {
+    const img=new Image(); img.src=url; await img.decode();
+    if (version!==loadVersion) return;
+    const scale=Math.min(1,4096/Math.max(img.naturalWidth,img.naturalHeight));
+    canvas.width=Math.max(1,Math.round(img.naturalWidth*scale)); canvas.height=Math.max(1,Math.round(img.naturalHeight*scale));
+    ctx.drawImage(img,0,0,canvas.width,canvas.height);
+    raster=ctx.getImageData(0,0,canvas.width,canvas.height);
+    overlay.setAttribute("viewBox",`0 0 ${canvas.width} ${canvas.height}`);
+    $("scene").style.display="block"; refresh();
+  } catch {
+    if (version===loadVersion) { $("step").textContent="Не удалось открыть кадр."; $("message").textContent="Попробуйте исходный снимок в JPEG или PNG."; }
+  } finally { URL.revokeObjectURL(url); }
+}
+$("files").onchange=()=>{
+  const start=frames.length;
+  for (const file of $("files").files) {
+    frames.push({file,points:[],accepted:null});
+    $("frames").add(new Option(file.name));
+  }
+  $("files").value=""; if (frames.length===start) return;
+  $("frames").selectedIndex=start; showFrame();
+};
+$("frames").onchange=showFrame;
+$("remove").onclick=()=>{
+  const i=$("frames").selectedIndex; frames.splice(i,1); $("frames").remove(i); showFrame();
+};
+$("zoom").onchange=()=>{ $("scene").style.width=`${100*Number($("zoom").value)}%`; refresh(); };
+$("scene").onclick=e=>{
+  if (!raster) return;
+  const rect=canvas.getBoundingClientRect();
+  current.points.push([(e.clientX-rect.left)*canvas.width/rect.width,(e.clientY-rect.top)*canvas.height/rect.height]);
+  current.accepted=null; refresh(); compare();
+};
+$("undo").onclick=()=>{ current.points.pop(); current.accepted=null; refresh(); compare(); };
+for (const id of ["left","right","span","source"]) $(id).oninput=()=>{
+  for (const f of frames) f.accepted=null;
+  refresh(); compare();
+};
+$("confirm").onclick=()=>{ if (candidate) current.accepted=candidate; refresh(); compare(); };
+showFrame();
+</script>
+</html>
